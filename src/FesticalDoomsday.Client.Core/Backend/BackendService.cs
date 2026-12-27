@@ -4444,10 +4444,11 @@ public sealed class BackendService : IDisposable
             _autoTrainWorker.Start();
         }
 
-        private void AutoTrainLoop()
+private void AutoTrainLoop()
         {
             while (!_autoTrainWorkerStop)
             {
+                _workerWake.Reset();
                 try
                 {
                     AutoTrainTick();
@@ -4457,10 +4458,11 @@ public sealed class BackendService : IDisposable
                     Log($"Automatic troop training tick failed: {exception.Message}", "warn");
                 }
 
-                _workerWake.Wait(500);
+                if (!_autoTrainWorkerStop)
+                    _workerWake.Wait(2000);
             }
         }
-
+        
         private void AutoTrainTick()
         {
             if (!_autoTrainEnabled || _game is null)
