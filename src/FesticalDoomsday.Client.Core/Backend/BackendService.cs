@@ -1764,9 +1764,6 @@ public sealed class BackendService : IDisposable
         private const double AutoTrainReplyTimeoutSeconds = 30;
         private static readonly IReadOnlyDictionary<uint, uint> AutoTrainBuildingTroopTypes = new Dictionary<uint, uint>
         {
-            [1034] = 1,
-            [1035] = 2,
-            [1036] = 3,
             [1037] = 4
         };
         private readonly object _autoTrainLock = new();
@@ -4615,7 +4612,7 @@ public sealed class BackendService : IDisposable
             }
 
             return FarmCatalog.Troops
-                .Where(troop => troop.Type == troopType && troop.Series == 1 && !rejected.Contains(troop.Id))
+                .Where(troop => troop.Id == 113 && troop.Type == troopType && troop.Series == 1 && !rejected.Contains(troop.Id))
                 .GroupBy(troop => troop.Rank)
                 .Select(group => group.OrderBy(troop => troop.Id).First())
                 .OrderBy(troop => troop.Id == preferredArmyId ? 0 : 1)
