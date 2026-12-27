@@ -1,0 +1,61 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
+    <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+    <PublishReferencesDocumentationFiles>false</PublishReferencesDocumentationFiles>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <AssemblyName>FesticalDoomsdayClient</AssemblyName>
+    <RootNamespace>FesticalDoomsday.Client</RootNamespace>
+    <Product>Festical Doomsday Last Survivors Client</Product>
+    <Title>Festical Doomsday Last Survivors Client</Title>
+    <Description>Multi-account manager for the Doomsday: Last Survivors game servers.</Description>
+    <Authors>Festical Doomsday Last Survivors Client contributors</Authors>
+    <RepositoryType>git</RepositoryType>
+    <Copyright>Copyright (c) Festical Doomsday Last Survivors Client contributors</Copyright>
+    <ApplicationIcon>Assets\ICON.ico</ApplicationIcon>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <Win32Manifest>app.manifest</Win32Manifest>
+    <Version>4.4.0</Version>
+    <FileVersion>4.4.0.0</FileVersion>
+    <AssemblyVersion>4.4.0.0</AssemblyVersion>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <Win32Manifest>app.manifest</Win32Manifest>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <AvaloniaResource Include="Assets\**" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="12.0.0" />
+    <PackageReference Include="Avalonia.Desktop" Version="12.0.0" />
+    <PackageReference Include="Avalonia.Fonts.Inter" Version="12.0.0" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.0.0" />
+    <PackageReference Include="Avalonia.Controls.WebView" Version="12.0.0" />
+    <PackageReference Include="Tmds.DBus.Protocol" Version="0.92.0" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(Configuration)' == 'Debug'">
+    <PackageReference Include="Avalonia.Diagnostics" Version="11.3.23" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="FesticalDoomsday.Client.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\FesticalDoomsday.Client.Core\FesticalDoomsday.Client.Core.csproj" />
+  </ItemGroup>
+
+</Project>

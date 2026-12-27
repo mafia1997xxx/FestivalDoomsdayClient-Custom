@@ -1,0 +1,103 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace FesticalDoomsday.Server.Telegram;
+
+public sealed class TelegramControlConfiguration
+{
+    public string BotToken { get; set; } = string.Empty;
+    public List<long> SuperAdminIds { get; set; } = [];
+    public Dictionary<string, List<long>> GroupManagerIds { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public void Validate()
+    {
+        if (BotToken.Length > 256)
+            throw new ArgumentException("BotToken is too long.");
+        if (SuperAdminIds.Any(id => id <= 0))
+            throw new ArgumentException("Telegram user IDs must be positive integers.");
+        if (GroupManagerIds.Any(pair => string.IsNullOrWhiteSpace(pair.Key) || pair.Key.Length > 100))
+            throw new ArgumentException("Group names must contain 1 to 100 characters.");
+        if (GroupManagerIds.Values.SelectMany(ids => ids).Any(id => id <= 0))
+            throw new ArgumentException("Telegram user IDs must be positive integers.");
+    }
+
+    public TelegramControlConfiguration Copy() => new()
+    {
+        BotToken = BotToken,
+        SuperAdminIds = SuperAdminIds.Distinct().ToList(),
+        GroupManagerIds = GroupManagerIds
+            .Where(pair => !string.IsNullOrWhiteSpace(pair.Key))
+            .ToDictionary(pair => pair.Key.Trim(), pair => pair.Value.Distinct().ToList(), StringComparer.OrdinalIgnoreCase)
+    };
+}
+
+public sealed class TelegramControlSettingsStore
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        WriteIndented = true,
+        Converters = { new JsonStringEnumConverter() }
+    };
+
+    private readonly object _lock = new();
+    private readonly string _path;
+    private TelegramControlConfiguration _configuration;
+
+    public TelegramControlSettingsStore(string? path = null)
+    {
+        _path = path ?? Path.Combine(AppContext.BaseDirectory, "telegram-control.json");
+        _configuration = Load();
+    }
+
+    public TelegramControlConfiguration Current
+    {
+        get
+        {
+            lock (_lock)
+                return _configuration.Copy();
+        }
+    }
+
+    public void Save(TelegramControlConfiguration configuration)
+    {
+        ArgumentNullException.ThrowIfNull(configuration);
+        configuration.Validate();
+        var copy = configuration.Copy();
+        lock (_lock)
+        {
+            var directory = Path.GetDirectoryName(Path.GetFullPath(_path));
+            if (!string.IsNullOrEmpty(directory))
+                Directory.CreateDirectory(directory);
+            var temp = _path + ".tmp-" + Guid.NewGuid().ToString("N");
+            try
+            {
+                File.WriteAllText(temp, JsonSerializer.Serialize(copy, JsonOptions));
+                File.Move(temp, _path, overwrite: true);
+                _configuration = copy;
+            }
+            finally
+            {
+                if (File.Exists(temp))
+                    File.Delete(temp);
+            }
+        }
+    }
+
+    private TelegramControlConfiguration Load()
+    {
+        if (!File.Exists(_path))
+            return new TelegramControlConfiguration();
+        try
+        {
+            var configuration = JsonSerializer.Deserialize<TelegramControlConfiguration>(File.ReadAllText(_path), JsonOptions)
+                                ?? throw new InvalidDataException("Telegram settings must be a JSON object.");
+            configuration.Validate();
+            return configuration.Copy();
+        }
+        catch (Exception exception) when (exception is JsonException or IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException)
+        {
+            throw new InvalidDataException($"Telegram settings file '{_path}' is invalid: {exception.Message}", exception);
+        }
+    }
+}

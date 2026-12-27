@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <PublishReferencesDocumentationFiles>false</PublishReferencesDocumentationFiles>
+    <RootNamespace>FesticalDoomsday.Cli</RootNamespace>
+    <AssemblyName>FesticalDoomsdayClient.Cli</AssemblyName>
+    <Version>4.4.0</Version>
+    <FileVersion>4.4.0.0</FileVersion>
+    <AssemblyVersion>4.4.0.0</AssemblyVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\FesticalDoomsday.Client.Core\FesticalDoomsday.Client.Core.csproj" />
+  </ItemGroup>
+
+</Project>
