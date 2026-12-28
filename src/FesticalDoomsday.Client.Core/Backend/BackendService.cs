@@ -2027,18 +2027,17 @@ public sealed class BackendService : IDisposable
         private string _farmLastSyncEntityRemoveNoticeDump = string.Empty;
         private string _farmLastMapSearchRequestDump = string.Empty;
         private string _farmLastMapSearchReplyDump = string.Empty;
+        private static readonly object SharedFleetNodesLock = new();
+        private static readonly Dictionary<ulong, (string AccountId, DateTime ClaimedAtUtc)> SharedFleetClaimedNodes = new();
+        private static readonly TimeSpan SharedFleetClaimTtl = TimeSpan.FromHours(3);
+
         private readonly Dictionary<uint, DateTime> _farmMapSearchLastRequestUtc = new();
+        private readonly Dictionary<ulong, DateTime> _farmRejectedNodesUntilUtc = new();
+        private int _farmMapSearchOffsetStep;
         private const string FarmMapSearchRequested = "Requested";
         private const string FarmMapSearchReplied = "Replied";
-        // One outstanding search per resource keeps reply correlation safe; accepted marches release the entry for the next queue.
         private sealed record FarmMapSearchPending(uint Resource, uint Level, int SlotIndex, string Phase, ulong EntityId, long X, long Y, DateTime RequestedAtUtc);
-        private readonly Dictionary<uint, FarmMapSearchPending> _farmMapSearchPending = new();
-        private int _farmLastSyncCollectNodeCount;
-        private JsonObject _farmLastSyncKinds = new();
-        private DateTime _farmWaitingMapSinceUtc = DateTime.MinValue;
-        private bool _farmMapUnknownReported;
-        private DateTime _farmLastNoNodeNoticeUtc = DateTime.MinValue;
-        private readonly Dictionary<int, DateTime> _farmLastIssueUtc = new();
+        private readonly Dictionary<int, FarmMapSearchPending> _farmMapSearchPending = new();
 
         // ---- human simulator ------------------------------------------------
         /// <summary>The shortest pause the human simulator takes after a return.</summary>
@@ -10926,23 +10925,15 @@ private void AutoTrainLoop()
 
                             deferredHandled = true;
                             break;
-                        case FarmTargetVerdict.EnteredReturning:
-                            deferredStatus = "returning";
-                            deferredSlot = current.Slot;
-                            deferredTarget = current.Target;
-                            deferredDetail = "The node is depleted; the march is on its way back.";
-                            deferredHandled = true;
-                            break;
-                        case FarmTargetVerdict.StillReturning:
-                            deferredHandled = true;
-                            break;
                         case FarmTargetVerdict.Returned:
+                            ReleaseFleetNode(current.EntityId);
                             _farmTargets.Resolve(slot.Index, returned: true, now, EstimateFarmTravelLocked(current));
                             ArmHumanSimWait(slot.Index, now);
                             returnedDetail =
                                 "March returned; searching for the next nearest free node.";
                             break;
                         case FarmTargetVerdict.LostNodeGone:
+                            ReleaseFleetNode(current.EntityId);
                             _farmTargets.Resolve(slot.Index, returned: false, now, EstimateFarmTravelLocked(current));
                             // The march did not return, but the slot is about
                             // to re-dispatch: the human simulator paces it the
@@ -10952,6 +10943,7 @@ private void AutoTrainLoop()
                                 "The target node is gone from the map view (depleted or despawned); re-dispatching to another node.";
                             break;
                         case FarmTargetVerdict.LostUnknown:
+                            ReleaseFleetNode(current.EntityId);
                             _farmTargets.Remove(slot.Index);
                             // Outcome unknown for THIS slot only: the march might
                             // exist on that node, so it is quarantined briefly —
@@ -10994,6 +10986,7 @@ private void AutoTrainLoop()
                         NodeMatches(node, slot));
                     if (activeNode is not null)
                     {
+                        ClaimFleetNode(activeNode.EntityId);
                         var adoptedSlot = _farmMarchCompositions.GetValueOrDefault(slot.Index) ?? slot;
                         _farmTargets.Adopt(slot.Index, activeNode.EntityId, adoptedSlot, activeNode, now);
                         // Conclusive evidence: the slot's own march is standing
@@ -11175,31 +11168,42 @@ private void AutoTrainLoop()
                             EmitAutoFarmStatus("waiting_march_home", slot,
                                 detail: $"All {queueLimit} march slots are out; this dispatch waits for a server slot to free.");
                         return;
-                    }
+                    } 
+target = null;
+                foreach (var expiredNode in _farmRejectedNodesUntilUtc
+                             .Where(pair => pair.Value <= now)
+                             .Select(pair => pair.Key)
+                             .ToArray())
+                {
+                    _farmRejectedNodesUntilUtc.Remove(expiredNode);
                 }
 
-                target = null;
                 var excludedNodeIds = _farmTargets.TargetedIds.ToHashSet();
-                if (_farmMapSearchPending.TryGetValue(slot.Resource, out var pendingSearch))
+                excludedNodeIds.UnionWith(_farmRejectedNodesUntilUtc.Keys);
+                AddOtherAccountFleetClaims(excludedNodeIds);
+
+                if (_farmMapSearchPending.TryGetValue(slot.Index, out var pendingSearch) &&
+                    pendingSearch.Phase == FarmMapSearchReplied)
                 {
-                    if (pendingSearch.Phase == FarmMapSearchReplied && pendingSearch.SlotIndex == slot.Index)
+                    if (_farmNodes.TryGet(pendingSearch.EntityId, out var cachedCandidate) &&
+                        cachedCandidate is not null &&
+                        now - cachedCandidate.LastSeenUtc <= _farmNodes.NodeTtl &&
+                        now - cachedCandidate.OccupancyLastSeenUtc <= _farmNodes.NodeTtl &&
+                        cachedCandidate.HasOccupancyState &&
+                        !cachedCandidate.IsOccupied &&
+                        cachedCandidate.RemainingResource != 0 &&
+                        !excludedNodeIds.Contains(cachedCandidate.EntityId) &&
+                        NodeMatches(cachedCandidate, slot))
                     {
-                        if (_farmNodes.TryGet(pendingSearch.EntityId, out var cachedCandidate) &&
-                            cachedCandidate is not null &&
-                            now - cachedCandidate.LastSeenUtc <= _farmNodes.NodeTtl &&
-                            now - cachedCandidate.OccupancyLastSeenUtc <= _farmNodes.NodeTtl &&
-                            cachedCandidate.HasOccupancyState &&
-                            !cachedCandidate.IsOccupied &&
-                            cachedCandidate.RemainingResource != 0 &&
-                            !excludedNodeIds.Contains(cachedCandidate.EntityId) &&
-                            NodeMatches(cachedCandidate, slot))
-                        {
-                            target = cachedCandidate;
-                        }
-                        else if (now - pendingSearch.RequestedAtUtc >= TimeSpan.FromSeconds(30))
-                        {
-                            _farmMapSearchPending.Remove(slot.Resource);
-                        }
+                        target = cachedCandidate;
+                    }
+                    else if (excludedNodeIds.Contains(pendingSearch.EntityId) ||
+                             (cachedCandidate is not null && cachedCandidate.HasOccupancyState &&
+                              (cachedCandidate.IsOccupied || cachedCandidate.RemainingResource == 0)) ||
+                             now - pendingSearch.RequestedAtUtc >= TimeSpan.FromSeconds(12))
+                    {
+                        _farmMapSearchPending.Remove(slot.Index);
+                        _farmMapSearchOffsetStep++;
                     }
                 }
                 if (target is null)
@@ -11221,42 +11225,50 @@ private void AutoTrainLoop()
                 var now = DateTime.UtcNow;
                 var sendMapSearch = false;
                 var requestedLevel = slot.NodeLevel;
+                long searchX = castleX;
+                long searchY = castleY;
                 lock (_farmLock)
                 {
-                    if (_farmMapSearchPending.TryGetValue(slot.Resource, out var pending))
+                    var canSendType = now - _farmMapSearchLastRequestUtc.GetValueOrDefault(slot.Resource) >= TimeSpan.FromSeconds(3);
+                    if (_farmMapSearchPending.TryGetValue(slot.Index, out var pending))
                     {
                         requestedLevel = pending.Level;
                         if (pending.Phase == FarmMapSearchRequested &&
-                            now - pending.RequestedAtUtc >= TimeSpan.FromSeconds(30))
+                            canSendType &&
+                            now - pending.RequestedAtUtc >= TimeSpan.FromSeconds(12))
                         {
-                            _farmMapSearchPending[slot.Resource] = pending with { RequestedAtUtc = now };
+                            _farmMapSearchPending[slot.Index] = pending with { RequestedAtUtc = now };
+                            _farmMapSearchLastRequestUtc[slot.Resource] = now;
                             sendMapSearch = true;
                         }
                         else if (pending.Phase == FarmMapSearchReplied &&
-                                 pending.SlotIndex == slot.Index &&
-                                 now - pending.RequestedAtUtc >= TimeSpan.FromSeconds(30))
+                                 canSendType &&
+                                 now - pending.RequestedAtUtc >= TimeSpan.FromSeconds(12))
                         {
-                            _farmMapSearchPending[slot.Resource] = new FarmMapSearchPending(
+                            _farmMapSearchPending[slot.Index] = new FarmMapSearchPending(
                                 slot.Resource, slot.NodeLevel, slot.Index,
                                 FarmMapSearchRequested, 0, 0, 0, now);
                             requestedLevel = slot.NodeLevel;
+                            _farmMapSearchLastRequestUtc[slot.Resource] = now;
                             sendMapSearch = true;
                         }
                     }
-                    else
+                    else if (canSendType)
                     {
-                        _farmMapSearchPending[slot.Resource] = new FarmMapSearchPending(
+                        _farmMapSearchPending[slot.Index] = new FarmMapSearchPending(
                             slot.Resource, slot.NodeLevel, slot.Index,
                             FarmMapSearchRequested, 0, 0, 0, now);
                         requestedLevel = slot.NodeLevel;
+                        _farmMapSearchLastRequestUtc[slot.Resource] = now;
                         sendMapSearch = true;
                     }
+                    (searchX, searchY) = FarmSearchCoordinates(castleX, castleY, _farmMapSearchOffsetStep);
                 }
 
                 if (sendMapSearch)
                 {
-                    game.Send(Protocol.BuildMapSearchRequest(slot.Resource, requestedLevel, castleX, castleY));
-                    Log($"MapSearch request sent: slot={slot.Index + 1} type={slot.Resource} level={requestedLevel} position=({castleX},{castleY}).", "debug");
+                    game.Send(Protocol.BuildMapSearchRequest(slot.Resource, requestedLevel, searchX, searchY));
+                    Log($"MapSearch request sent: slot={slot.Index + 1} type={slot.Resource} level={requestedLevel} position=({searchX},{searchY}).", "debug");
                     EmitAutoFarmStatus("searching", slot,
                         detail: $"Waiting for a fresh map sync to confirm a free resource tile of type {slot.Resource}.");
                 }
@@ -11584,9 +11596,9 @@ private void AutoTrainLoop()
                 {
                     if (_farmTargets.Contains(slot.Index))
                         return;
+                    ClaimFleetNode(target.EntityId);
                     farmTarget = _farmTargets.Begin(slot.Index, target.EntityId, dispatchedSlot, target, DateTime.UtcNow);
                 }
-
                 try
                 {
                     // D4: drop anything queued before this send; a reply taken after it is this dispatch's.
@@ -11677,10 +11689,25 @@ private void AutoTrainLoop()
                             }
                             if (armyBusy && slot.TroopId == 0 && dispatchedSlot.TroopId != 0)
                                 _farmRejectedTroopsUntilUtc[dispatchedSlot.TroopId] = rejectedFormationUntil;
+
+                            ReleaseFleetNode(target.EntityId);
+                            var nodeProblem = !heroBusy && !armyBusy && !vehicleEquip && !secondHeroRejected;
+                            if (nodeProblem)
+                            {
+                                _farmRejectedNodesUntilUtc[target.EntityId] = DateTime.UtcNow.AddMinutes(5);
+                                _farmMapSearchOffsetStep++;
+                                if (_farmMapSearchPending.TryGetValue(slot.Index, out var failedPending) &&
+                                    failedPending.EntityId == target.EntityId)
+                                {
+                                    _farmMapSearchPending.Remove(slot.Index);
+                                }
+                            }
+
                             var delay = _farmTargets.NoteRejectedDispatch(slot.Index, farmTarget,
                                 classKey, DateTime.UtcNow,
                                 heroBusy ? FarmTargetLedger.HeroBusyRetryFloor : null,
                                 vehicleEquip || secondHeroRejected ? TimeSpan.FromSeconds(2)
+                                    : reply.ErrorCode == 5607 ? TimeSpan.FromSeconds(5)
                                     : armyBusy ? TimeSpan.FromSeconds(25) : null);
                             var classes = _farmTargets.ServerErrorClasses(slot.Index);
                             detail = secondHeroRejected
@@ -11709,10 +11736,10 @@ private void AutoTrainLoop()
                         _farmMarchCompositions[slot.Index] = dispatchedSlot;
                         _farmLastIssueUtc.Remove(slot.Index);
                         _farmHumanSimDispatchAt.Remove(slot.Index);
-                        if (_farmMapSearchPending.TryGetValue(slot.Resource, out var pending) &&
+                        if (_farmMapSearchPending.TryGetValue(slot.Index, out var pending) &&
                             pending.EntityId == target.EntityId)
                         {
-                            _farmMapSearchPending.Remove(slot.Resource);
+                            _farmMapSearchPending.Remove(slot.Index);
                         }
                         if (dispatchedSlot.Hero1 != 0)
                             _farmRejectedHeroesUntilUtc.Remove(dispatchedSlot.Hero1);
@@ -11749,6 +11776,7 @@ private void AutoTrainLoop()
                 {
                     lock (_farmLock)
                     {
+                        ReleaseFleetNode(target.EntityId);
                         _farmTargets.Remove(slot.Index);
                         _farmMarchCompositions.Remove(slot.Index);
                     }
@@ -11771,6 +11799,96 @@ private void AutoTrainLoop()
                 return false;
             var definition = FarmCatalog.NodeByConfigId(configId);
             return definition is not null && definition.Type == slot.Resource;
+        }
+
+        private void ClaimFleetNode(ulong entityId)
+        {
+            if (entityId == 0)
+                return;
+            lock (SharedFleetNodesLock)
+                SharedFleetClaimedNodes[entityId] = (Id, DateTime.UtcNow);
+        }
+
+        private void ReleaseFleetNode(ulong entityId)
+        {
+            if (entityId == 0)
+                return;
+            lock (SharedFleetNodesLock)
+            {
+                if (SharedFleetClaimedNodes.TryGetValue(entityId, out var entry) && entry.AccountId == Id)
+                    SharedFleetClaimedNodes.Remove(entityId);
+            }
+        }
+
+        private void ReleaseAllFleetNodes()
+        {
+            lock (SharedFleetNodesLock)
+            {
+                foreach (var entityId in SharedFleetClaimedNodes
+                             .Where(pair => pair.Value.AccountId == Id)
+                             .Select(pair => pair.Key)
+                             .ToArray())
+                {
+                    SharedFleetClaimedNodes.Remove(entityId);
+                }
+            }
+        }
+
+        private void AddOtherAccountFleetClaims(HashSet<ulong> excluded)
+        {
+            var now = DateTime.UtcNow;
+            lock (SharedFleetNodesLock)
+            {
+                foreach (var pair in SharedFleetClaimedNodes.ToArray())
+                {
+                    if (now - pair.Value.ClaimedAtUtc >= SharedFleetClaimTtl)
+                        SharedFleetClaimedNodes.Remove(pair.Key);
+                    else if (pair.Value.AccountId != Id)
+                        excluded.Add(pair.Key);
+                }
+            }
+        }
+
+        private FarmMapSearchPending? FindPendingMapSearchLocked(uint resourceType, string? phase = null) =>
+            _farmMapSearchPending.Values
+                .Where(entry => entry.Resource == resourceType &&
+                                (phase is null || entry.Phase == phase))
+                .OrderBy(entry => entry.RequestedAtUtc)
+                .FirstOrDefault();
+
+        private static uint NextFarmSearchLevel(uint configuredLevel, uint currentLevel)
+        {
+            if (configuredLevel > 0)
+            {
+                return currentLevel switch
+                {
+                    5 => 6,
+                    6 => 7,
+                    7 => 0,
+                    0 => configuredLevel,
+                    _ => 6
+                };
+            }
+            return currentLevel switch
+            {
+                0 => 6,
+                6 => 5,
+                5 => 7,
+                _ => 0
+            };
+        }
+
+        private static (long X, long Y) FarmSearchCoordinates(long castleX, long castleY, int step)
+        {
+            var (dx, dy) = (step % 5) switch
+            {
+                1 => (60000L, 0L),
+                2 => (0L, 60000L),
+                3 => (-60000L, 0L),
+                4 => (0L, -60000L),
+                _ => (0L, 0L)
+            };
+            return (Math.Max(0L, castleX + dx), Math.Max(0L, castleY + dy));
         }
 
         private bool ShouldReportFarmIssue(int slotIndex)
@@ -12196,6 +12314,7 @@ private void AutoTrainLoop()
                             ClearFarmOutcomeUnknownLocked(slotIndex);
                         if (machine is not null)
                         {
+                            ReleaseFleetNode(machine.EntityId);
                             _farmTargets.Resolve(machine.Slot.Index, returned: true, DateTime.UtcNow, EstimateFarmTravelLocked(machine));
                             ArmHumanSimWait(machine.Slot.Index, DateTime.UtcNow);
                         }
@@ -14526,38 +14645,31 @@ private void AutoTrainLoop()
                         {
                             var resourceType = (uint)reply.SearchType;
                             var slotNumber = 0;
+                            uint nextLevel = 0;
                             lock (_farmLock)
                             {
-                                if (_farmMapSearchPending.TryGetValue(resourceType, out var failedPending))
+                                var failedPending = FindPendingMapSearchLocked(resourceType, FarmMapSearchRequested)
+                                    ?? FindPendingMapSearchLocked(resourceType);
+                                if (failedPending is not null)
                                 {
                                     slotNumber = failedPending.SlotIndex + 1;
-                                    // Descend only for this pending attempt. The
-                                    // configured slot level remains unchanged.
-                                    var nextLevel = failedPending.Level > 1
-                                        ? failedPending.Level - 1
-                                        : failedPending.Level == 1 ? 0u : 0u;
-                                    if (nextLevel != failedPending.Level)
+                                    var configuredLevel = _farmPlan?.Slots
+                                        .FirstOrDefault(s => s.Index == failedPending.SlotIndex)?.NodeLevel ?? 0;
+                                    nextLevel = NextFarmSearchLevel(configuredLevel, failedPending.Level);
+                                    if (nextLevel == 0 || nextLevel == configuredLevel)
+                                        _farmMapSearchOffsetStep++;
+                                    _farmMapSearchPending[failedPending.SlotIndex] = failedPending with
                                     {
-                                        _farmMapSearchPending[resourceType] = failedPending with
-                                        {
-                                            Level = nextLevel,
-                                            Phase = FarmMapSearchRequested,
-                                            EntityId = 0,
-                                            X = 0,
-                                            Y = 0,
-                                            RequestedAtUtc = DateTime.UtcNow.AddSeconds(-30)
-                                        };
-                                    }
-                                    else
-                                    {
-                                        _farmMapSearchPending.Remove(resourceType);
-                                    }
+                                        Level = nextLevel,
+                                        Phase = FarmMapSearchRequested,
+                                        EntityId = 0,
+                                        X = 0,
+                                        Y = 0,
+                                        RequestedAtUtc = DateTime.UtcNow.AddSeconds(-15)
+                                    };
                                 }
                             }
                             var attemptedLevel = reply.SearchLevel;
-                            var remainingLevel = attemptedLevel > 1
-                                ? attemptedLevel - 1
-                                : 0u;
                             var resourceLabel = resourceType switch
                             {
                                 FarmCatalog.FoodType => "FOOD",
@@ -14566,7 +14678,7 @@ private void AutoTrainLoop()
                                 FarmCatalog.OilType => "OIL",
                                 _ => "UNKNOWN"
                             };
-                            Log($"Slot {slotNumber}: MapSearch failed: type={resourceLabel} level={attemptedLevel} error={reply.ErrorCode}; retrying level={remainingLevel}.", "warn");
+                            Log($"Slot {slotNumber}: MapSearch failed: type={resourceLabel} level={attemptedLevel} error={reply.ErrorCode}; retrying level={nextLevel}.", "warn");
                             _farmWake.Set();
                             break;
                         }
@@ -14589,15 +14701,24 @@ private void AutoTrainLoop()
                                 {
                                     Log($"Ignoring MapSearch reply type={resourceType}: technology {requiredTech} is not unlocked.", "warn");
                                     lock (_farmLock)
-                                        _farmMapSearchPending.Remove(resourceType);
+                                    {
+                                        if (FindPendingMapSearchLocked(resourceType) is { } blockedPending)
+                                            _farmMapSearchPending.Remove(blockedPending.SlotIndex);
+                                    }
                                     break;
                                 }
                             }
+                            ulong regionId;
+                            uint kingdomId;
                             lock (_farmLock)
                             {
-                                if (_farmMapSearchPending.TryGetValue(resourceType, out var pending))
+                                regionId = _farmRegionId;
+                                kingdomId = _farmKingdomId;
+                                var pending = FindPendingMapSearchLocked(resourceType, FarmMapSearchRequested)
+                                    ?? FindPendingMapSearchLocked(resourceType);
+                                if (pending is not null)
                                 {
-                                    _farmMapSearchPending[resourceType] = new FarmMapSearchPending(
+                                    _farmMapSearchPending[pending.SlotIndex] = new FarmMapSearchPending(
                                         resourceType,
                                         pending.Level,
                                         pending.SlotIndex,
@@ -14605,14 +14726,12 @@ private void AutoTrainLoop()
                                         reply.EntityId,
                                         reply.X,
                                         reply.Y,
-                                        pending.RequestedAtUtc);
+                                        DateTime.UtcNow);
                                 }
-
-                                uint? configId = pending?.Level == 0
-                                    ? null
-                                    : pending is not null
-                                        ? FarmCatalog.Node(resourceType, pending.Level)?.ConfigId
-                                        : null;
+                                var effectiveLevel = reply.SearchLevel > 0
+                                    ? (uint)reply.SearchLevel
+                                    : (pending is { Level: > 0 } ? pending.Level : 5u);
+                                var configId = FarmCatalog.Node(resourceType, effectiveLevel)?.ConfigId;
                                 _farmNodes.InsertOrMerge(new WorldEntity
                                 {
                                     Kind = Protocol.CollectEntityKind,
@@ -14621,12 +14740,26 @@ private void AutoTrainLoop()
                                     Y = reply.Y,
                                     HasPosition = true,
                                     ResourceConfigId = configId,
-                                    ResourceLevel = pending?.Level == 0 ? null : pending?.Level,
+                                    ResourceLevel = effectiveLevel,
                                     IsOccupied = false,
                                     HasOccupancyState = false
                                 }, DateTime.UtcNow);
                             }
+                            var mapGame = _game;
+                            if (mapGame is not null && regionId != 0 && kingdomId != 0)
+                            {
+                                try
+                                {
+                                    mapGame.Send(Protocol.BuildViewMapRequest(regionId, kingdomId, reply.X, reply.Y));
+                                }
+                                catch (Exception exception) when (exception is IOException or ObjectDisposedException
+                                                                   or SocketException or InvalidOperationException)
+                                {
+                                }
+                            }
+                            _farmWake.Set();
                         }
+                            
                     }
                     catch (ProtocolError exception)
                     {
@@ -15695,6 +15828,9 @@ private void AutoTrainLoop()
                 _farmLastMapSearchReplyDump = string.Empty;
                 _farmMapSearchLastRequestUtc.Clear();
                 _farmMapSearchPending.Clear();
+                _farmRejectedNodesUntilUtc.Clear();
+                _farmMapSearchOffsetStep = 0;
+                ReleaseAllFleetNodes();
                 _farmNodes.Clear();
                 // D1: a reconnect invalidates every confirmed march from the
                 // previous session. Targets that are not seen again at the node
@@ -16089,6 +16225,9 @@ private void AutoTrainLoop()
                 _farmLastMapSearchReplyDump = string.Empty;
                 _farmMapSearchLastRequestUtc.Clear();
                 _farmMapSearchPending.Clear();
+                _farmRejectedNodesUntilUtc.Clear();
+                _farmMapSearchOffsetStep = 0;
+                ReleaseAllFleetNodes();
                 _farmNodes.Clear();
                 _farmHasCastlePosition = false;
                 // D1: drop every target of the dead session so stale confirmed
@@ -16314,6 +16453,8 @@ private void AutoTrainLoop()
             _farmWake.Set();
             lock (_farmLock)
             {
+                ReleaseAllFleetNodes();
+                _farmRejectedNodesUntilUtc.Clear();
                 _farmTargets.ClearAll();
                 _farmOutcomeUnknownSinceUtc.Clear();
                 _farmMarchBusy.Clear();
