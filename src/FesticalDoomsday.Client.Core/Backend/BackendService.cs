@@ -2038,7 +2038,6 @@ public sealed class BackendService : IDisposable
         private const string FarmMapSearchReplied = "Replied";
         private sealed record FarmMapSearchPending(uint Resource, uint Level, int SlotIndex, string Phase, ulong EntityId, long X, long Y, DateTime RequestedAtUtc);
         private readonly Dictionary<int, FarmMapSearchPending> _farmMapSearchPending = new();
-        private readonly Dictionary<int, FarmMapSearchPending> _farmMapSearchPending = new();
         private int _farmLastSyncCollectNodeCount;
         private JsonObject _farmLastSyncKinds = new();
         private DateTime _farmWaitingMapSinceUtc = DateTime.MinValue;
