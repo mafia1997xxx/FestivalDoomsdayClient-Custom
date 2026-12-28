@@ -2038,7 +2038,13 @@ public sealed class BackendService : IDisposable
         private const string FarmMapSearchReplied = "Replied";
         private sealed record FarmMapSearchPending(uint Resource, uint Level, int SlotIndex, string Phase, ulong EntityId, long X, long Y, DateTime RequestedAtUtc);
         private readonly Dictionary<int, FarmMapSearchPending> _farmMapSearchPending = new();
-
+        private readonly Dictionary<int, FarmMapSearchPending> _farmMapSearchPending = new();
+        private int _farmLastSyncCollectNodeCount;
+        private JsonObject _farmLastSyncKinds = new();
+        private DateTime _farmWaitingMapSinceUtc = DateTime.MinValue;
+        private bool _farmMapUnknownReported;
+        private DateTime _farmLastNoNodeNoticeUtc = DateTime.MinValue;
+        private readonly Dictionary<int, DateTime> _farmLastIssueUtc = new();
         // ---- human simulator ------------------------------------------------
         /// <summary>The shortest pause the human simulator takes after a return.</summary>
         private const int HumanSimWaitMinSeconds = 5;
@@ -10925,6 +10931,16 @@ private void AutoTrainLoop()
 
                             deferredHandled = true;
                             break;
+                        case FarmTargetVerdict.EnteredReturning:
+                            deferredStatus = "returning";
+                            deferredSlot = current.Slot;
+                            deferredTarget = current.Target;
+                            deferredDetail = "The node is depleted; the march is on its way back.";
+                            deferredHandled = true;
+                            break;
+                        case FarmTargetVerdict.StillReturning:
+                            deferredHandled = true;
+                            break;
                         case FarmTargetVerdict.Returned:
                             ReleaseFleetNode(current.EntityId);
                             _farmTargets.Resolve(slot.Index, returned: true, now, EstimateFarmTravelLocked(current));
@@ -11168,8 +11184,9 @@ private void AutoTrainLoop()
                             EmitAutoFarmStatus("waiting_march_home", slot,
                                 detail: $"All {queueLimit} march slots are out; this dispatch waits for a server slot to free.");
                         return;
-                    } 
-target = null;
+                    }
+                }
+                target = null;
                 foreach (var expiredNode in _farmRejectedNodesUntilUtc
                              .Where(pair => pair.Value <= now)
                              .Select(pair => pair.Key)
